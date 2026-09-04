@@ -13,10 +13,13 @@ add_library(rendering_engine STATIC
     src/texture/texture.cpp
     src/ufbx_implementation.cpp
     src/mesh/mesh.cpp
+    src/tools/range_allocator.cpp
     src/asset_systems/texture_loader.cpp
     src/asset_systems/material_system.cpp
     src/asset_systems/submesh_system.cpp
+    src/asset_systems/animation_importer.cpp
     src/core_systems/transformation_system.cpp
+    src/core_systems/animation_system.cpp
     src/metal_backend/argument_table_manager.cpp
     src/metal_backend/command_allocator_pool.cpp
     src/metal_backend/residency_manager.cpp
