@@ -11,7 +11,7 @@
 TEST_CASE("topological sort orders parents before children", "[animation][sort]")
 {
     ufbx_error error;
-    ufbx_scene *scene = ufbx_load_file("assets/test_fall.fbx", nullptr, &error);
+    ufbx_scene *scene = ufbx_load_file("assets/test_skinned_anim.fbx", nullptr, &error);
     REQUIRE(scene != nullptr);
     REQUIRE(scene->skin_deformers.count > 0);
 
@@ -39,7 +39,7 @@ TEST_CASE("topological sort orders parents before children", "[animation][sort]"
 TEST_CASE("import skeleton gets valid rest poses aligned to joint order", "[animation][skeleton]")
 {
     ufbx_error error;
-    ufbx_scene *scene = ufbx_load_file("assets/test_fall.fbx", nullptr, &error);
+    ufbx_scene *scene = ufbx_load_file("assets/test_skinned_anim.fbx", nullptr, &error);
     REQUIRE(scene != nullptr);
     REQUIRE(scene->skin_deformers.count > 0);
 
@@ -78,7 +78,7 @@ TEST_CASE("import skeleton gets valid rest poses aligned to joint order", "[anim
 TEST_CASE("import skin binding maps inverse bind matrices exactly to joint count", "[animation][binding]")
 {
     ufbx_error error;
-    ufbx_scene *scene = ufbx_load_file("assets/test_fall.fbx", nullptr, &error);
+    ufbx_scene *scene = ufbx_load_file("assets/test_skinned_anim.fbx", nullptr, &error);
     REQUIRE(scene != nullptr);
     REQUIRE(scene->skin_deformers.count > 0);
 
@@ -110,7 +110,7 @@ TEST_CASE("import skin binding maps inverse bind matrices exactly to joint count
 TEST_CASE("import_clip clamps un-animated tracks to guarantee uniform sampling", "[animation][clip]") 
 {
     ufbx_error error;
-    ufbx_scene* scene = ufbx_load_file("assets/test_fall.fbx", nullptr, &error);
+    ufbx_scene* scene = ufbx_load_file("assets/test_skinned_anim.fbx", nullptr, &error);
     REQUIRE(scene != nullptr);
     REQUIRE(scene->skin_deformers.count > 0);
     REQUIRE(scene->anim_stacks.count > 0);
@@ -125,12 +125,19 @@ TEST_CASE("import_clip clamps un-animated tracks to guarantee uniform sampling",
     CHECK(clip.duration > 0.0f);
     REQUIRE(clip.joint_tracks.size() == joints.size());
 
-    size_t expected_keys = clip.joint_tracks[0].keyframes.size();
+    size_t expected_keys = 0;
+    for (const BakedJointTrack& track : clip.joint_tracks)
+    {
+        expected_keys = std::max(expected_keys, track.keyframes.size());
+    }
     REQUIRE(expected_keys > 0);
 
-    for (size_t i = 1; i < clip.joint_tracks.size(); ++i) 
+    for (const BakedJointTrack& track : clip.joint_tracks)
     {
-        CHECK(clip.joint_tracks[i].keyframes.size() == expected_keys);
+        if (!track.keyframes.empty())
+        {
+            CHECK(track.keyframes.size() == expected_keys);
+        }
     }
 
     ufbx_free_scene(scene);

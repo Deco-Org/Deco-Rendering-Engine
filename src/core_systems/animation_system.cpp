@@ -22,6 +22,21 @@ AnimationSystem::AnimationSystem(MTL::Device *device)
 
 AnimationSystem::~AnimationSystem()
 {
+    for (SkeletonDescription *skeleton : skeletons)
+    {
+        delete skeleton;
+    }
+
+    for (SkinBindingDescription *skin_binding : skin_bindings)
+    {
+        delete skin_binding;
+    }
+
+    for (AnimationClipDescription *clip : clips)
+    {
+        delete clip;
+    }
+
     for (uint8_t i = 0; i < Config::MAX_FRAMES_IN_FLIGHT; ++i)
     {
         if (skinning_buffers[i])
@@ -34,72 +49,192 @@ AnimationSystem::~AnimationSystem()
 
 SkeletonHandle AnimationSystem::add_skeleton(SkeletonDescription description)
 {
-    skeletons.push_back(std::move(description));
-    return static_cast<uint32_t>(skeletons.size() - 1);
+    SkeletonRenderThreadInputBufferEntry entry;
+    largest_skeleton_handle++;
+    entry.handle = largest_skeleton_handle;
+    entry.description = new SkeletonDescription(std::move(description));
+
+    skeleton_buffer_manager.add_to_additions_input_buffer(&entry, 1, largest_skeleton_handle);
+    return entry.handle;
 }
 
 SkinBindingHandle AnimationSystem::add_skin_binding(SkinBindingDescription description)
 {
-    skin_bindings.push_back(std::move(description));
-    return static_cast<uint32_t>(skin_bindings.size() - 1);
+    SkinBindingRenderThreadInputBufferEntry entry;
+    largest_skin_binding_handle++;
+    entry.handle = largest_skin_binding_handle;
+    entry.description = new SkinBindingDescription(std::move(description));
+
+    skin_binding_buffer_manager.add_to_additions_input_buffer(&entry, 1, largest_skin_binding_handle);
+    return entry.handle;
 }
 
 ClipHandle AnimationSystem::add_clip(AnimationClipDescription description)
 {
-    clips.push_back(std::move(description));
-    return static_cast<uint32_t>(clips.size() - 1);
+    ClipRenderThreadInputBufferEntry entry;
+    largest_clip_handle++;
+    entry.handle = largest_clip_handle;
+    entry.description = new AnimationClipDescription(std::move(description));
+    
+    clip_buffer_manager.add_to_additions_input_buffer(&entry, 1, largest_clip_handle);
+    return entry.handle;
 }
 
 AnimationInstanceHandle AnimationSystem::add_instance(SkeletonHandle skeleton, SkinBindingHandle skin_binding)
 {
-    AnimationInstance instance;
-    instance.skeleton = skeleton;    
-    instance.skin_binding = skin_binding;
-
-    uint32_t joint_count = skeletons[skeleton].joint_count;
-    instance.joint_model_matrices.resize(joint_count);
-    instance.skinning_matrices.resize(joint_count);
-
-    // should check range has val, waiting for log util
-    auto range = skinning_allocator.alloc(joint_count);
-    instance.skinning_range = *range;
+    AnimationInstanceRenderThreadInputBufferEntry entry;
+    entry.skeleton = skeleton;
+    entry.skin_binding = skin_binding;
 
     if (!free_instance_handles.empty())
     {
-        AnimationInstanceHandle handle = free_instance_handles.back();
+        entry.handle = free_instance_handles.back();
         free_instance_handles.pop_back();
-        instances[handle] = std::move(instance);
-        return handle;
+    }
+    else
+    {
+        largest_instance_handle++;
+        entry.handle = largest_instance_handle;
     }
 
-    instances.push_back(std::move(instance));
-    return static_cast<uint32_t>(instances.size() - 1);
+    instance_buffer_manager.add_to_additions_input_buffer(&entry, 1, largest_instance_handle);
+    return entry.handle;
 }
 
 void AnimationSystem::remove_instance(AnimationInstanceHandle instance)
 {
-    skinning_allocator.free(instances[instance].skinning_range);
-    instances[instance].skeleton = INVALID_SKELETON_HANDLE;
     free_instance_handles.push_back(instance);
+    instance_buffer_manager.add_to_removals_input_buffer(&instance, 1);
+}
+
+void AnimationSystem::add_playback_update(PlaybackUpdateEntry entry)
+{
+    ThreadCommunication::add_to_buffer(playback_updates_input_buffer, &entry, 1);
 }
 
 void AnimationSystem::play(AnimationInstanceHandle instance, ClipHandle clip, const bool loop)
 {
-    auto& context = instances[instance];
-    context.clip = clip;
-    context.current_time = 0.0f;
-    context.loops = loop;
-    context.is_playing = true;
+    add_playback_update({ .handle = instance, .type = PlaybackUpdateType::Play, .clip = clip, .loop = loop });
 }
 
 void AnimationSystem::stop(AnimationInstanceHandle instance)
 {
-    instances[instance].is_playing = false;
+    add_playback_update({ .handle = instance, .type = PlaybackUpdateType::Stop });
 }
 
 void AnimationSystem::set_playback_speed(AnimationInstanceHandle instance, const float speed)
 {
-    instances[instance].playback_speed = speed;
+    add_playback_update({ .handle = instance, .type = PlaybackUpdateType::SetPlaybackSpeed, .playback_speed = speed });
+}
+
+template<typename Description, typename Entry, typename Handle>
+static void store_descriptions(std::vector<Description*>& storage, Entry *entries, size_t count, Handle max_handle)
+{
+    if (count > 0 && max_handle >= storage.size())
+    {
+        storage.resize(max_handle + 1, nullptr);
+    }
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        storage[entries[i].handle] = entries[i].description;
+    }
+
+    delete[] entries;
+}
+
+void AnimationSystem::drain_input_buffers()
+{
+    AnimationInstanceHandle *removed_instances = nullptr;
+    size_t removed_instance_count = 0;
+    instance_buffer_manager.drain_removals_input_buffer(&removed_instances, &removed_instance_count);
+
+    PlaybackUpdateEntry *playback_updates = nullptr;
+    size_t playback_update_count = 0;
+    ThreadCommunication::drain_buffer(playback_updates_input_buffer, &playback_updates, &playback_update_count);
+
+    AnimationInstanceRenderThreadInputBufferEntry *added_instances = nullptr;
+    size_t added_instance_count = 0;
+    AnimationInstanceHandle max_instance_handle = 0;
+    instance_buffer_manager.drain_additions_input_buffer(&added_instances, &added_instance_count, &max_instance_handle);
+
+    ClipRenderThreadInputBufferEntry *added_clips = nullptr;
+    size_t added_clip_count = 0;
+    ClipHandle max_clip_handle = 0;
+    clip_buffer_manager.drain_additions_input_buffer(&added_clips, &added_clip_count, &max_clip_handle);
+
+    SkinBindingRenderThreadInputBufferEntry *added_skin_bindings = nullptr;
+    size_t added_skin_binding_count = 0;
+    SkinBindingHandle max_skin_binding_handle = 0;
+    skin_binding_buffer_manager.drain_additions_input_buffer(&added_skin_bindings, &added_skin_binding_count, &max_skin_binding_handle);
+
+    SkeletonRenderThreadInputBufferEntry *added_skeletons = nullptr;
+    size_t added_skeleton_count = 0;
+    SkeletonHandle max_skeleton_handle = 0;
+    skeleton_buffer_manager.drain_additions_input_buffer(&added_skeletons, &added_skeleton_count, &max_skeleton_handle);
+
+    store_descriptions(skeletons, added_skeletons, added_skeleton_count, max_skeleton_handle);
+    store_descriptions(skin_bindings, added_skin_bindings, added_skin_binding_count, max_skin_binding_handle);
+    store_descriptions(clips, added_clips, added_clip_count, max_clip_handle);
+
+    if (added_instance_count > 0 && max_instance_handle >= instances.size())
+    {
+        instances.resize(max_instance_handle + 1);
+    }
+    
+    for (size_t i = 0; i < added_instance_count; ++i)
+    {
+        AnimationInstance instance;
+        uint32_t joint_count = skeletons[added_instances[i].skeleton]->joint_count;
+
+        auto range = skinning_allocator.alloc(joint_count);
+        if (range)
+        {
+            instance.skeleton = added_instances[i].skeleton;
+            instance.skin_binding = added_instances[i].skin_binding;
+            instance.joint_model_matrices.resize(joint_count);
+            instance.skinning_matrices.resize(joint_count, matrix_identity_float4x4);
+            instance.skinning_range = *range;
+            instance.dirty_frames = Config::MAX_FRAMES_IN_FLIGHT;
+        }
+
+        instances[added_instances[i].handle] = std::move(instance);
+    }
+
+    for (size_t i = 0; i < playback_update_count; ++i)
+    {
+        AnimationInstance& context = instances[playback_updates[i].handle];
+
+        switch (playback_updates[i].type)
+        {
+            case PlaybackUpdateType::Play:
+                context.clip = playback_updates[i].clip;
+                context.current_time = 0.0f;
+                context.loops = playback_updates[i].loop;
+                context.is_playing = true;
+                break;
+            case PlaybackUpdateType::Stop:
+                context.is_playing = false;
+                break;
+            case PlaybackUpdateType::SetPlaybackSpeed:
+                context.playback_speed = playback_updates[i].playback_speed;
+                break;
+        }
+    }
+
+    for (size_t i = 0; i < removed_instance_count; ++i)
+    {
+        AnimationInstance& instance = instances[removed_instances[i]];
+        if (instance.skeleton != INVALID_SKELETON_HANDLE)
+        {
+            skinning_allocator.free(instance.skinning_range);
+            instance.skeleton = INVALID_SKELETON_HANDLE;
+        }
+    }
+
+    delete[] removed_instances;
+    delete[] playback_updates;
+    delete[] added_instances;
 }
 
 void AnimationSystem::sample_track(
@@ -209,9 +344,9 @@ void AnimationSystem::update(float delta_time)
     {
         if (!animation_loaded(instance) || !instance.is_playing) continue;
 
-        const AnimationClipDescription& clip = clips[instance.clip];
-        const SkeletonDescription& skeleton = skeletons[instance.skeleton];
-        const SkinBindingDescription& binding = skin_bindings[instance.skin_binding];
+        const AnimationClipDescription& clip = *clips[instance.clip];
+        const SkeletonDescription& skeleton = *skeletons[instance.skeleton];
+        const SkinBindingDescription& binding = *skin_bindings[instance.skin_binding];
 
         instance.current_time += delta_time * instance.playback_speed;
 
@@ -225,10 +360,12 @@ void AnimationSystem::update(float delta_time)
             instance.is_playing = false;
         }
 
-         for (uint32_t i = 0; i < skeleton.joint_count; ++i)
+        for (uint32_t i = 0; i < skeleton.joint_count; ++i)
         {
             evaluate_joint(instance, clip, skeleton, binding, i);
         }
+
+        instance.dirty_frames = Config::MAX_FRAMES_IN_FLIGHT;
     }
 }
 
@@ -238,7 +375,7 @@ void AnimationSystem::update_skinning_buffer(uint8_t buffer_index)
 
     for (AnimationInstance& instance : instances)
     {
-        if (instance.skeleton == INVALID_SKELETON_HANDLE || !instance.is_playing)
+        if (instance.skeleton == INVALID_SKELETON_HANDLE || instance.dirty_frames == 0)
         {
             continue;
         }
@@ -247,7 +384,14 @@ void AnimationSystem::update_skinning_buffer(uint8_t buffer_index)
             buffer_data + instance.skinning_range.start,
             instance.skinning_matrices.data(),
             instance.skinning_matrices.size() * sizeof(matrix_float4x4));
+
+        instance.dirty_frames--;
     }
+}
+
+MTL::Buffer *AnimationSystem::get_skinning_buffer(uint8_t buffer_index) const
+{
+    return skinning_buffers[buffer_index];
 }
 
 NS::UInteger AnimationSystem::get_skinning_buffer_offset(AnimationInstanceHandle instance) const
